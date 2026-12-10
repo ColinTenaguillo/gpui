@@ -433,6 +433,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             window_did_resize as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
+            sel!(animationResizeTime:),
+            animation_resize_time as extern "C" fn(_, Sel, NSRect) -> f64,
+        );
+        decl.add_method(
             sel!(windowDidChangeOcclusionState:),
             window_did_change_occlusion_state as extern "C" fn(_, Sel, *mut AnyObject),
         );
@@ -709,6 +713,13 @@ struct MacWindowState {
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
     is_exiting_fullscreen: bool,
+    // Set until the tick after the window opens. A zoom asked for in that tick,
+    // as for a window opened maximized, must not animate: AppKit runs the
+    // animation in a nested run loop that holds the main thread, and every
+    // task queued on it, for its whole length.
+    opening: bool,
+    // Set while a zoom must not animate, for `animationResizeTime:`.
+    resize_instantly: bool,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -1229,6 +1240,8 @@ impl MacWindow {
                     app_owns_titlebar_drag,
                     fullscreen_restore_bounds: Bounds::default(),
                     is_exiting_fullscreen: false,
+                    opening: true,
+                    resize_instantly: false,
                     simple_fullscreen_state: None,
                     move_tab_to_new_window_callback: None,
                     merge_all_windows_callback: None,
@@ -1403,6 +1416,15 @@ impl MacWindow {
                 let mut window_state = window.0.lock();
                 window_state.move_traffic_light();
                 window_state.sheet_parent = sheet_parent;
+                let opened = Rc::downgrade(&window.0);
+                window_state
+                    .foreground_executor
+                    .spawn(async move {
+                        if let Some(state) = opened.upgrade() {
+                            state.lock().opening = false;
+                        }
+                    })
+                    .detach();
             }
 
             Ok(window)
@@ -2089,10 +2111,19 @@ impl PlatformWindow for MacWindow {
         let this = self.0.lock();
         let window = this.native_window;
         let closed = this.closed.clone();
+        let instantly = this.opening;
+        let state = Rc::downgrade(&self.0);
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
+                    let set_instantly = |on| {
+                        if let Some(state) = state.upgrade() {
+                            state.lock().resize_instantly = on;
+                        }
+                    };
+                    set_instantly(instantly);
                     let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
+                    set_instantly(false);
                 })
             })
             .detach();
@@ -3402,6 +3433,17 @@ fn rebuild_view_display_link(frames: &DisplayLinkFrames, native_view: NonNull<NS
                 .displayLinkWithTarget_selector(target, selector)
         }
     });
+}
+
+// AppKit's length for an animated frame change, none while a zoom must not
+// animate. While the state is unset or locked elsewhere, AppKit's own length
+// is used rather than waiting.
+extern "C" fn animation_resize_time(this: &AnyObject, _: Sel, frame: NSRect) -> f64 {
+    let state = unsafe { window_state_if_set(this) };
+    if state.is_some_and(|s| s.try_lock().is_some_and(|s| s.resize_instantly)) {
+        return 0.;
+    }
+    unsafe { msg_send![super(this, class!(NSWindow)), animationResizeTime: frame] }
 }
 
 extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
